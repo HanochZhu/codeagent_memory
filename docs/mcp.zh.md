@@ -30,7 +30,7 @@ cam --project /path/to/project mcp
 
 `initialize` 会带上 `instructions`，说明 recall → 代码图 → add 的流程。
 
-一条记忆是一条事实，或一个问题的解决路径（现象、原因、改法、如何验证）。两段内容能分别被问到，或者会分别过时，就分成两条。一次 `cam_add` 可以用 `summary` 和 `body` 写一条，也可以用 `memories` 写多条；数组里的 `parent`、`supersedes`、`links` 用 `#0`、`#1` 互指。
+一条记忆是一个事实、一项用户习惯或偏好、一个常用流程，或一个问题的解决路径（现象、原因、改法、如何验证）。用户明确表达偏好或反复采用某种做法时，记下做法和适用场景。常用流程的触发条件和有序步骤放在同一条里。两段内容能分别被问到，或者会分别过时，就分成两条。一次 `cam_add` 可以用 `summary` 和 `body` 写一条，也可以用 `memories` 写多条；数组里的 `parent`、`supersedes`、`links` 用 `#0`、`#1` 互指。
 `cam_recall.query` 必须使用英语，`cam_add.summary` 也必须使用英语（含非拉丁字符会被拒绝）；`cam_add.body` 正文支持非拉丁字符，并且只写这一条需要的细节。
 `cam_add.links` 用于连接相关的多条事实以构建知识图谱（召回会从直接命中扩展一跳 links 作为补充上下文）。
 `serverInfo.version` 的格式是 `<crate 版本>+<git 提交号>`。磁盘上的 `cam` 二进制发生变化后，工具返回会附上 `cam 已更新，请重启 MCP 服务`，直到 MCP 进程重启。

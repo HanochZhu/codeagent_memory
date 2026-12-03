@@ -29,8 +29,8 @@ Workflow:
 1. cam_recall first, with the question written in English. Reuse a hit when it is latest and not needs_update. A hit with body_truncated (only with snippets) carries a snippet: cam_mem_show it before relying on details.
 2. Before reading code, make sure the graph is indexed: if cam_ls / cam_find / cam_grep / cam_read / cam_ref report an empty or not-indexed graph, call cam_index once for that project, then retry. The first cam_index indexes every file; later calls apply only changes (pass force=true to rebuild everything). After that, this MCP process incrementally watches its own project. A nested git checkout is skipped while its own MCP holds `.cam/incremental.lock`; otherwise this process writes that checkout's `.cam/cam.db`.
 3. On miss / stale / needs_update: use cam_find for symbol names or cam_grep for literal source text, then cam_read / cam_ref as needed.
-4. After you solve it, store what you learned with cam_add. One memory is one fact, or the solution path for one problem (symptom, cause, change, and how to verify). If two pieces can be asked about separately, or can become outdated separately, store them as two memories. A body holds only the detail that one memory needs.
-   Put several memories from the same solution in one cam_add call as `memories`. Inside that array, parent, supersedes, and links may use #0, #1, ... for other items. Recall appends one-hop linked memories as supplemental context after direct hits. Example: {"memories":[{"summary":"The shell tool truncates output at 1000 lines","body":"formatLargeTextForModel keeps the last 1000 lines."},{"summary":"Images use a separate size cap","body":"Images over 5 MB base64 are replaced with a not-sent note.","links":["#0"]}]}. A later cam_add can link by the returned id. Summary is English; the body may contain non-Latin characters. supersedes replaces an older revision; parent only sets the structural tree parent.
+4. Use cam_add when you learn something reusable. One memory is one fact, one established user habit or preference, one recurring workflow, or the solution path for one problem (symptom, cause, change, and how to verify). For habits, capture what the user states or repeatedly does and when it applies. For a workflow, keep its trigger and ordered steps together. If two pieces can be asked about separately, or can become outdated separately, store them as two memories. A body holds only the detail that one memory needs.
+   Put several memories from the same task in one cam_add call as `memories`. Inside that array, parent, supersedes, and links may use #0, #1, ... for other items. Recall appends one-hop linked memories as supplemental context after direct hits. Example: {"memories":[{"summary":"The shell tool truncates output at 1000 lines","body":"formatLargeTextForModel keeps the last 1000 lines."},{"summary":"Images use a separate size cap","body":"Images over 5 MB base64 are replaced with a not-sent note.","links":["#0"]}]}. A later cam_add can link by the returned id. Summary is English; the body may contain non-Latin characters. supersedes replaces an older revision; parent only sets the structural tree parent.
 
 Subagents usually have no MCP. Instruct them to run the equivalent CLI with --json in the project directory (see each tool description), including `cam index` once if the graph is not built. `cam add` stores one memory per invocation; connect it to an earlier one with `--link <id>`.
 
@@ -640,12 +640,12 @@ fn tool_defs() -> Vec<Value> {
         ),
         tool(
             "cam_add",
-            "Store one memory, or several memories from the same solution. Each memory is one fact, or the solution path for one problem (symptom, cause, change, and how to verify). If two pieces can be asked about separately, or can become outdated separately, store them as separate memories; a body holds only the detail one memory needs. Pass one memory as summary and body. Pass several as memories, and use #0, #1, ... inside that array for parent, supersedes, and links. Summary must be English; the body supports non-Latin characters. links connects related memories (recall appends one-hop linked memories as supplemental context). parent is structural hierarchy. supersedes replaces an older revision. Equivalent CLI, one memory per invocation: cam add --summary \"...\" [--parent ID] [--supersedes ID] [--link ID]... --body \"...\" (or --file / stdin)",
+            "Store one memory, or several memories from the same task. Each memory is one fact, one established user habit or preference, one recurring workflow, or the solution path for one problem (symptom, cause, change, and how to verify). For habits, capture what the user states or repeatedly does and when it applies. For a workflow, keep its trigger and ordered steps together. If two pieces can be asked about separately, or can become outdated separately, store them as separate memories; a body holds only the detail one memory needs. Pass one memory as summary and body. Pass several as memories, and use #0, #1, ... inside that array for parent, supersedes, and links. Summary must be English; the body supports non-Latin characters. links connects related memories (recall appends one-hop linked memories as supplemental context). parent is structural hierarchy. supersedes replaces an older revision. Equivalent CLI, one memory per invocation: cam add --summary \"...\" [--parent ID] [--supersedes ID] [--link ID]... --body \"...\" (or --file / stdin)",
             json!({
                 "type": "object",
                 "properties": {
-                    "summary": { "type": "string", "description": "One-line English title for this one fact or solution path. Must be written in English." },
-                    "body": { "type": "string", "description": "Detail this one fact or solution path needs, and nothing else. Supports non-Latin characters." },
+                    "summary": { "type": "string", "description": "One-line English title for this one memory. Must be written in English." },
+                    "body": { "type": "string", "description": "Detail this memory needs. Supports non-Latin characters." },
                     "parent": { "type": "string", "description": "Structural parent memory id, or #0, #1, ... when this item is inside memories. This relation may branch and does not affect latest." },
                     "supersedes": { "type": "string", "description": "Older revision replaced by this memory. An existing id, or #0, #1, ... inside memories. Omit for a structural child or independent memory." },
                     "links": {
@@ -655,12 +655,12 @@ fn tool_defs() -> Vec<Value> {
                     },
                     "memories": {
                         "type": "array",
-                        "description": "Several memories from the same solution, stored in one call. Each item is one fact or one solution path. parent, supersedes, and links on an item may use #0, #1, ... to refer to other items in this array. Do not also pass top-level summary or body.",
+                        "description": "Several memories from the same task, stored in one call. parent, supersedes, and links on an item may use #0, #1, ... to refer to other items in this array. Do not also pass top-level summary or body.",
                         "items": {
                             "type": "object",
                             "properties": {
-                                "summary": { "type": "string", "description": "One-line English title for this one fact or solution path." },
-                                "body": { "type": "string", "description": "Detail this one fact or solution path needs, and nothing else. Supports non-Latin characters." },
+                                "summary": { "type": "string", "description": "One-line English title for this one memory." },
+                                "body": { "type": "string", "description": "Detail this memory needs. Supports non-Latin characters." },
                                 "parent": { "type": "string", "description": "Structural parent: an existing memory id, or #0, #1, ... in this array." },
                                 "supersedes": { "type": "string", "description": "Older revision this memory replaces: an existing id, or #0, #1, ... in this array." },
                                 "links": {
@@ -830,16 +830,16 @@ fn prompt_defs() -> Vec<Value> {
         }),
         json!({
             "name": "remember_solution",
-            "description": "Store what was just learned as one memory per fact or problem solution path.",
+            "description": "Store what was just learned as one memory per fact, user habit or preference, recurring workflow, or problem solution path.",
             "arguments": [
                 {
                     "name": "summary",
-                    "description": "One-line English title for one fact or solution path. Split the text first if it contains more than one.",
+                    "description": "One-line English title for one memory. Split the text first if it contains more than one.",
                     "required": true
                 },
                 {
                     "name": "body",
-                    "description": "Detail for one fact or solution path. If it contains several, split them into a cam_add memories array.",
+                    "description": "Detail for one memory. If it contains several, split them into a cam_add memories array.",
                     "required": true
                 }
             ]
@@ -871,7 +871,7 @@ fn get_prompt(params: &Value) -> Result<Value, DispatchError> {
             let summary = required_str(&args, "summary").map_err(DispatchError::InvalidParams)?;
             let body = required_str(&args, "body").map_err(DispatchError::InvalidParams)?;
             format!(
-                "Store this as cam memory. One memory is one fact, or the solution path for one problem (symptom, cause, change, and how to verify). If the text below contains more than one, call cam_add once with a memories array and point parent, supersedes, and links at other items with #0, #1, .... Otherwise call cam_add with this summary and body. Summary must be English; the body supports non-Latin characters.\n\n\
+                "Store this as cam memory. One memory is one fact, one established user habit or preference, one recurring workflow, or the solution path for one problem (symptom, cause, change, and how to verify). For habits, capture what the user states or repeatedly does and when it applies. For a workflow, keep its trigger and ordered steps together. If the text below contains more than one, call cam_add once with a memories array and point parent, supersedes, and links at other items with #0, #1, .... Otherwise call cam_add with this summary and body. Summary must be English; the body supports non-Latin characters.\n\n\
                  summary: {summary}\n\n\
                  body:\n{body}"
             )
@@ -1066,10 +1066,10 @@ mod tests {
             add["inputSchema"]["properties"]["memories"]["type"],
             "array"
         );
-        assert!(add["description"]
-            .as_str()
-            .unwrap()
-            .contains("solution path"));
+        for topic in ["solution path", "user habit", "recurring workflow"] {
+            assert!(add["description"].as_str().unwrap().contains(topic));
+            assert!(INSTRUCTIONS.contains(topic));
+        }
         assert!(!add.to_string().contains("Full write-up"));
         assert!(INSTRUCTIONS.contains("#0"));
         assert!(INSTRUCTIONS.contains("separately"));
@@ -1180,6 +1180,8 @@ mod tests {
         assert!(text.contains("memories"));
         assert!(text.contains("#0"));
         assert!(text.contains("solution path"));
+        assert!(text.contains("user habit"));
+        assert!(text.contains("ordered steps"));
     }
 
     #[test]

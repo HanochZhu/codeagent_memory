@@ -29,16 +29,16 @@
     },
     {
       "name": "remember_solution",
-      "description": "Store what was just learned as one memory per fact or problem solution path.",
+      "description": "Store what was just learned as one memory per fact, user habit or preference, recurring workflow, or problem solution path.",
       "arguments": [
         {
           "name": "summary",
-          "description": "One-line English title for one fact or solution path. Split the text first if it contains more than one.",
+          "description": "One-line English title for one memory. Split the text first if it contains more than one.",
           "required": true
         },
         {
           "name": "body",
-          "description": "Detail for one fact or solution path. If it contains several, split them into a cam_add memories array.",
+          "description": "Detail for one memory. If it contains several, split them into a cam_add memories array.",
           "required": true
         }
       ]
@@ -237,12 +237,12 @@
     },
     {
       "name": "cam_add",
-      "description": "Store one memory, or several memories from the same solution. Each memory is one fact, or the solution path for one problem (symptom, cause, change, and how to verify). If two pieces can be asked about separately, or can become outdated separately, store them as separate memories; a body holds only the detail one memory needs. Pass one memory as summary and body. Pass several as memories, and use #0, #1, ... inside that array for parent, supersedes, and links. Summary must be English; the body supports non-Latin characters. links connects related memories (recall does not walk them). parent is structural hierarchy. supersedes replaces an older revision. Equivalent CLI, one memory per invocation: cam add --summary \"...\" [--parent ID] [--supersedes ID] [--link ID]... --body \"...\" (or --file / stdin)",
+      "description": "Store one memory, or several memories from the same task. Each memory is one fact, one established user habit or preference, one recurring workflow, or the solution path for one problem (symptom, cause, change, and how to verify). For habits, capture what the user states or repeatedly does and when it applies. For a workflow, keep its trigger and ordered steps together. If two pieces can be asked about separately, or can become outdated separately, store them as separate memories; a body holds only the detail one memory needs. Pass one memory as summary and body. Pass several as memories, and use #0, #1, ... inside that array for parent, supersedes, and links. Summary must be English; the body supports non-Latin characters. links connects related memories (recall does not walk them). parent is structural hierarchy. supersedes replaces an older revision. Equivalent CLI, one memory per invocation: cam add --summary \"...\" [--parent ID] [--supersedes ID] [--link ID]... --body \"...\" (or --file / stdin)",
       "inputSchema": {
         "type": "object",
         "properties": {
           "body": {
-            "description": "Detail this one fact or solution path needs, and nothing else. Supports non-Latin characters.",
+            "description": "Detail this memory needs. Supports non-Latin characters.",
             "type": "string"
           },
           "hash_embed": {
@@ -257,17 +257,17 @@
             "type": "array"
           },
           "memories": {
-            "description": "Several memories from the same solution, stored in one call. Each item is one fact or one solution path. parent, supersedes, and links on an item may use #0, #1, ... to refer to other items in this array. Do not also pass top-level summary or body.",
+            "description": "Several memories from the same task, stored in one call. parent, supersedes, and links on an item may use #0, #1, ... to refer to other items in this array. Do not also pass top-level summary or body.",
             "type": "array",
             "items": {
               "type": "object",
               "properties": {
                 "summary": {
-                  "description": "One-line English title for this one fact or solution path.",
+                  "description": "One-line English title for this one memory.",
                   "type": "string"
                 },
                 "body": {
-                  "description": "Detail this one fact or solution path needs, and nothing else. Supports non-Latin characters.",
+                  "description": "Detail this memory needs. Supports non-Latin characters.",
                   "type": "string"
                 },
                 "parent": {
@@ -299,7 +299,7 @@
             "type": "string"
           },
           "summary": {
-            "description": "One-line English title for this one fact or solution path. Must be written in English.",
+            "description": "One-line English title for this one memory. Must be written in English.",
             "type": "string"
           },
           "supersedes": {
