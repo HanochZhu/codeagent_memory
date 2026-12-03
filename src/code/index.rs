@@ -32,10 +32,8 @@ pub const CAM_IGNORE_FILE: &str = ".camignore";
 pub(crate) const SKIP_DIR_NAMES: &[&str] =
     &["target", "node_modules", ".cam", ".git", "vendor", "dist"];
 
-/// Bumped when the stored raw relation rows change shape. A database created
-/// before `node_refs` existed re-parses every file once so later incremental
-/// edge rebuilds have the rows they need.
-const GRAPH_REFS_VERSION: &str = "1";
+/// Version 1 stored raw relations. Version 2 records the originating file on each edge.
+const GRAPH_REFS_VERSION: &str = "2";
 
 #[derive(Debug, Serialize)]
 pub struct IndexReport {
@@ -166,16 +164,9 @@ fn index_project_locked(
     project: &Project,
     on_progress: &mut dyn FnMut(IndexProgress),
 ) -> Result<IndexReport> {
-    project.ensure_initialized()?;
-    let conn = db::open_db(&project.db_path())?;
-    conn.execute_batch(
-        "DELETE FROM edges; DELETE FROM nodes; DELETE FROM files;
-         DELETE FROM node_refs; DELETE FROM node_impls;",
-    )?;
-    drop(conn);
-    let own = sync_own(project, on_progress)?;
+    let own = sync_own(project, on_progress, true)?;
     let mut report = IndexReport {
-        files: own.report.files_added,
+        files: own.report.files_added + own.report.files_modified,
         nodes: own.report.nodes,
         edges: own.report.edges,
         skipped: own.report.skipped,
@@ -233,7 +224,7 @@ fn with_graph_write<T>(body: impl FnOnce() -> Result<T>) -> Result<T> {
 }
 
 fn sync_tree(project: &Project) -> Result<SyncReport> {
-    let mut own = sync_own(project, &mut |_| {})?;
+    let mut own = sync_own(project, &mut |_| {}, false)?;
     for rel in own.children {
         let child = Project {
             root: project.root.join(&rel),
@@ -271,21 +262,27 @@ fn merge_sync(parent: &mut SyncReport, child: SyncReport) {
     parent.skipped += child.skipped;
 }
 
-fn sync_own(project: &Project, progress: &mut dyn FnMut(IndexProgress)) -> Result<OwnSync> {
+fn sync_own(
+    project: &Project,
+    progress: &mut dyn FnMut(IndexProgress),
+    full: bool,
+) -> Result<OwnSync> {
     let started = Instant::now();
-    project.ensure_initialized()?;
-    let conn = db::open_db(&project.db_path())?;
-
+    let mut conn = project.connect()?;
     let (sources, children, mut skipped) = scan_source_files(project, progress)?;
     let child_rels: Vec<String> = children.into_iter().map(|child| child.rel).collect();
-    write_code_projects(&conn, &child_rels)?;
     let existing = load_file_stats(&conn)?;
-    let force_relations = graph_refs_version(&conn)?.as_deref() != Some(GRAPH_REFS_VERSION);
+    if full && skipped > 0 && !existing.is_empty() {
+        anyhow::bail!("incomplete directory scan during graph rebuild ({skipped} errors)");
+    }
+    let version = graph_refs_version(&conn)?;
+    let rebuild_edges = full || version.as_deref() != Some(GRAPH_REFS_VERSION);
+    let reparse = full || !matches!(version.as_deref(), Some("1" | GRAPH_REFS_VERSION));
     let mut current = HashSet::new();
     let mut added = Vec::new();
     let mut modified = Vec::new();
     let mut touched = Vec::new();
-    let mut unchanged = Vec::new();
+    let mut unchanged = 0;
 
     for src in sources {
         current.insert(src.rel.clone());
@@ -294,10 +291,14 @@ fn sync_own(project: &Project, progress: &mut dyn FnMut(IndexProgress)) -> Resul
             added.push(PendingFile { src, hash: None });
             continue;
         };
+        if reparse {
+            modified.push(PendingFile { src, hash: None });
+            continue;
+        }
         let same_stat =
             src.modified_ns.is_some() && old.size == src.size && old.modified_ns == src.modified_ns;
         if same_stat {
-            unchanged.push(src);
+            unchanged += 1;
             continue;
         }
         match hash_file(&src.abs) {
@@ -321,26 +322,7 @@ fn sync_own(project: &Project, progress: &mut dyn FnMut(IndexProgress)) -> Resul
         .cloned()
         .collect();
 
-    // A database indexed before raw relation rows existed cannot rebuild
-    // dependents incrementally; re-parse every source once so they are stored.
-    if force_relations {
-        modified.extend(
-            unchanged
-                .drain(..)
-                .map(|src| PendingFile { src, hash: None }),
-        );
-        modified.append(&mut touched);
-    }
-
-    let files_checked = added.len() + modified.len() + touched.len() + unchanged.len();
-    if added.is_empty() && modified.is_empty() && removed.is_empty() {
-        update_touched(&conn, &touched)?;
-        return Ok(OwnSync {
-            report: unchanged_sync_report(&conn, files_checked, skipped, started)?,
-            children: child_rels,
-        });
-    }
-
+    let files_checked = added.len() + modified.len() + touched.len() + unchanged;
     let mut extracted = Vec::new();
     let mut added_ok = 0usize;
     let mut modified_ok = 0usize;
@@ -358,7 +340,13 @@ fn sync_own(project: &Project, progress: &mut dyn FnMut(IndexProgress)) -> Resul
         report(progress, IndexPhase::Parsing, parsed, parse_total);
     }
     for pending in &modified {
-        if let Some(file) = extract_or_skip(project, pending, &mut skipped) {
+        // A failed forced rebuild must leave the previous graph available.
+        let file = if full {
+            Some(extract_file(project, pending)?)
+        } else {
+            extract_or_skip(project, pending, &mut skipped)
+        };
+        if let Some(file) = file {
             modified_ok += 1;
             extracted.push(file);
         }
@@ -366,38 +354,37 @@ fn sync_own(project: &Project, progress: &mut dyn FnMut(IndexProgress)) -> Resul
         report(progress, IndexPhase::Parsing, parsed, parse_total);
     }
     let changed_len = extracted.len();
-    if changed_len == 0 && removed.is_empty() {
-        update_touched(&conn, &touched)?;
-        return Ok(OwnSync {
-            report: unchanged_sync_report(&conn, files_checked, skipped, started)?,
-            children: child_rels,
-        });
-    }
-
     let changed_paths: HashSet<String> = extracted
         .iter()
         .map(|file| file.rel.clone())
         .chain(removed.iter().cloned())
         .collect();
-    // When every file is being re-parsed, the affected set is already complete.
-    let affected = affected_files(
-        &conn,
-        &changed_paths,
-        &extracted,
-        !force_relations && !existing.is_empty(),
-    )?;
-
     if changed_len > 0 {
         report(progress, IndexPhase::Storing, 0, changed_len);
     }
 
     {
-        let tx = conn.unchecked_transaction()?;
-        for path in &removed {
-            tx.execute("DELETE FROM nodes WHERE file_path = ?1", [path])?;
-            tx.execute("DELETE FROM node_refs WHERE file_path = ?1", [path])?;
-            tx.execute("DELETE FROM node_impls WHERE file_path = ?1", [path])?;
-            tx.execute("DELETE FROM files WHERE path = ?1", [path])?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        write_code_projects(&tx, &child_rels)?;
+        let affected = if rebuild_edges {
+            current.into_iter().collect::<BTreeSet<_>>()
+        } else {
+            affected_files(&tx, &changed_paths, &extracted)?
+        };
+        if rebuild_edges {
+            tx.execute("DELETE FROM edges", [])?;
+        }
+        if full {
+            tx.execute_batch("DELETE FROM nodes; DELETE FROM files; DELETE FROM node_refs; DELETE FROM node_impls;")?;
+        } else {
+            for path in &changed_paths {
+                tx.execute("DELETE FROM nodes WHERE file_path = ?1", [path])?;
+                tx.execute("DELETE FROM node_refs WHERE file_path = ?1", [path])?;
+                tx.execute("DELETE FROM node_impls WHERE file_path = ?1", [path])?;
+            }
+            for path in &removed {
+                tx.execute("DELETE FROM files WHERE path = ?1", [path])?;
+            }
         }
         for pending in &touched {
             tx.execute(
@@ -411,9 +398,6 @@ fn sync_own(project: &Project, progress: &mut dyn FnMut(IndexProgress)) -> Resul
             )?;
         }
         for (i, file) in extracted.iter().enumerate() {
-            tx.execute("DELETE FROM nodes WHERE file_path = ?1", [&file.rel])?;
-            tx.execute("DELETE FROM node_refs WHERE file_path = ?1", [&file.rel])?;
-            tx.execute("DELETE FROM node_impls WHERE file_path = ?1", [&file.rel])?;
             insert_file_and_defs(&tx, file)?;
             insert_relation_rows(&tx, file)?;
             insert_impl_rows(&tx, file)?;
@@ -423,17 +407,21 @@ fn sync_own(project: &Project, progress: &mut dyn FnMut(IndexProgress)) -> Resul
         let resolve_total = affected.len();
         if resolve_total > 0 {
             report(progress, IndexPhase::Resolving, 0, resolve_total);
+            let name_index = load_name_index(&tx)?;
+            for (i, path) in affected.iter().enumerate() {
+                if !rebuild_edges {
+                    tx.execute("DELETE FROM edges WHERE owner_path = ?1", [path])?;
+                }
+                rebuild_file_edges(&tx, path, &name_index)?;
+                report(progress, IndexPhase::Resolving, i + 1, resolve_total);
+            }
         }
-        let name_index = load_name_index(&tx)?;
-        for (i, path) in affected.iter().enumerate() {
-            delete_file_edges(&tx, path)?;
-            rebuild_file_edges(&tx, path, &name_index)?;
-            report(progress, IndexPhase::Resolving, i + 1, resolve_total);
+        if rebuild_edges {
+            tx.execute(
+                "INSERT OR REPLACE INTO meta(key, value) VALUES ('graph_refs_version', ?1)",
+                [GRAPH_REFS_VERSION],
+            )?;
         }
-        tx.execute(
-            "INSERT OR REPLACE INTO meta(key, value) VALUES ('graph_refs_version', ?1)",
-            [GRAPH_REFS_VERSION],
-        )?;
         tx.commit()?;
     }
 
@@ -453,13 +441,11 @@ fn sync_own(project: &Project, progress: &mut dyn FnMut(IndexProgress)) -> Resul
     })
 }
 
-fn write_code_projects(conn: &Connection, rels: &[String]) -> Result<()> {
-    let tx = conn.unchecked_transaction()?;
+fn write_code_projects(tx: &Connection, rels: &[String]) -> Result<()> {
     tx.execute("DELETE FROM code_projects", [])?;
     for rel in rels {
         tx.execute("INSERT INTO code_projects(rel_path) VALUES (?1)", [rel])?;
     }
-    tx.commit()?;
     Ok(())
 }
 
@@ -592,26 +578,6 @@ fn load_file_stats(conn: &rusqlite::Connection) -> Result<HashMap<String, FileSt
     Ok(map)
 }
 
-fn update_touched(conn: &rusqlite::Connection, touched: &[PendingFile]) -> Result<()> {
-    if touched.is_empty() {
-        return Ok(());
-    }
-    let tx = conn.unchecked_transaction()?;
-    for pending in touched {
-        tx.execute(
-            "UPDATE files SET size = ?1, modified_at = ?2, modified_ns = ?3 WHERE path = ?4",
-            rusqlite::params![
-                pending.src.size,
-                pending.src.modified_at,
-                pending.src.modified_ns,
-                &pending.src.rel
-            ],
-        )?;
-    }
-    tx.commit()?;
-    Ok(())
-}
-
 fn hash_file(path: &Path) -> Result<String> {
     let bytes = fs::read(path)?;
     Ok(hex::encode(Sha256::digest(&bytes)))
@@ -739,25 +705,6 @@ fn extract_or_skip(
     }
 }
 
-fn unchanged_sync_report(
-    conn: &Connection,
-    files_checked: usize,
-    skipped: usize,
-    started: Instant,
-) -> Result<SyncReport> {
-    Ok(SyncReport {
-        files_checked,
-        files_added: 0,
-        files_modified: 0,
-        files_removed: 0,
-        files_parsed: 0,
-        nodes: db::table_count(conn, "nodes")? as usize,
-        edges: db::table_count(conn, "edges")? as usize,
-        skipped,
-        duration_ms: started.elapsed().as_millis() as u64,
-    })
-}
-
 fn insert_file_and_defs(conn: &Connection, file: &ExtractedFile) -> Result<()> {
     let rel = file.rel.as_str();
     let lang = file.lang;
@@ -803,10 +750,6 @@ fn insert_file_and_defs(conn: &Connection, file: &ExtractedFile) -> Result<()> {
                 def.end_line,
                 def.signature
             ],
-        )?;
-        conn.execute(
-            "INSERT OR IGNORE INTO edges(source, target, kind, line) VALUES (?1, ?2, 'contains', ?3)",
-            rusqlite::params![file_id, id, def.start_line],
         )?;
     }
     Ok(())
@@ -891,12 +834,8 @@ fn affected_files(
     conn: &Connection,
     changed_paths: &HashSet<String>,
     extracted: &[ExtractedFile],
-    expand_dependents: bool,
-) -> Result<Vec<String>> {
+) -> Result<BTreeSet<String>> {
     let mut affected: BTreeSet<String> = changed_paths.iter().cloned().collect();
-    if !expand_dependents {
-        return Ok(affected.into_iter().collect());
-    }
 
     let mut names: BTreeSet<String> = BTreeSet::new();
     for path in changed_paths {
@@ -913,25 +852,24 @@ fn affected_files(
         }
     }
     if names.is_empty() {
-        return Ok(affected.into_iter().collect());
+        return Ok(affected);
     }
 
     // Avoid SQLite's bound-parameter limit for a large change set. The inserts
     // share one transaction instead of committing once per name.
-    let tx = conn.unchecked_transaction()?;
-    tx.execute(
+    conn.execute(
         "CREATE TEMP TABLE IF NOT EXISTS sync_names(name TEXT PRIMARY KEY)",
         [],
     )?;
-    tx.execute("DELETE FROM sync_names", [])?;
+    conn.execute("DELETE FROM sync_names", [])?;
     {
-        let mut insert = tx.prepare("INSERT OR IGNORE INTO sync_names(name) VALUES (?1)")?;
+        let mut insert = conn.prepare("INSERT OR IGNORE INTO sync_names(name) VALUES (?1)")?;
         for name in &names {
             insert.execute([name])?;
         }
     }
     {
-        let mut stmt = tx.prepare(
+        let mut stmt = conn.prepare(
             "SELECT DISTINCT file_path FROM node_refs
                  JOIN sync_names ON node_refs.target_name = sync_names.name
              UNION
@@ -949,16 +887,7 @@ fn affected_files(
             affected.insert(row?);
         }
     }
-    tx.commit()?;
-    Ok(affected.into_iter().collect())
-}
-
-fn delete_file_edges(conn: &Connection, path: &str) -> Result<()> {
-    conn.execute(
-        "DELETE FROM edges WHERE source IN (SELECT id FROM nodes WHERE file_path = ?1)",
-        [path],
-    )?;
-    Ok(())
+    Ok(affected)
 }
 
 fn rebuild_file_edges(
@@ -974,7 +903,7 @@ fn rebuild_file_edges(
         rows.collect::<rusqlite::Result<_>>()?
     };
     for (id, line) in &defs {
-        insert_edge(conn, &file_id, id, "contains", *line)?;
+        insert_edge(conn, path, &file_id, id, "contains", *line)?;
     }
 
     let refs: Vec<StoredRef> = {
@@ -1012,6 +941,7 @@ fn rebuild_file_edges(
             }
             insert_edge(
                 conn,
+                path,
                 &reference.source_id,
                 &target_id,
                 &reference.edge_kind,
@@ -1049,7 +979,7 @@ fn rebuild_file_edges(
                     if type_id == trait_id {
                         continue;
                     }
-                    insert_edge(conn, type_id, trait_id, "implements", block.line)?;
+                    insert_edge(conn, path, type_id, trait_id, "implements", block.line)?;
                 }
             }
             continue;
@@ -1057,12 +987,12 @@ fn rebuild_file_edges(
         let method_line = block.method_line.unwrap_or(block.line);
         for type_id in &types {
             if method_id != *type_id {
-                insert_edge(conn, type_id, &method_id, "contains", method_line)?;
+                insert_edge(conn, path, type_id, &method_id, "contains", method_line)?;
             }
-            insert_edge(conn, &method_id, type_id, "references", method_line)?;
+            insert_edge(conn, path, &method_id, type_id, "references", method_line)?;
             for trait_id in &traits {
                 if method_id != *trait_id {
-                    insert_edge(conn, &method_id, trait_id, "references", method_line)?;
+                    insert_edge(conn, path, &method_id, trait_id, "references", method_line)?;
                 }
             }
         }
@@ -1070,10 +1000,17 @@ fn rebuild_file_edges(
     Ok(())
 }
 
-fn insert_edge(conn: &Connection, source: &str, target: &str, kind: &str, line: i64) -> Result<()> {
+fn insert_edge(
+    conn: &Connection,
+    path: &str,
+    source: &str,
+    target: &str,
+    kind: &str,
+    line: i64,
+) -> Result<()> {
     conn.execute(
-        "INSERT OR IGNORE INTO edges(source, target, kind, line) VALUES (?1, ?2, ?3, ?4)",
-        rusqlite::params![source, target, kind, line],
+        "INSERT OR IGNORE INTO edges(owner_path, source, target, kind, line) VALUES (?1, ?2, ?3, ?4, ?5)",
+        rusqlite::params![path, source, target, kind, line],
     )?;
     Ok(())
 }

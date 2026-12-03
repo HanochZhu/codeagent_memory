@@ -733,9 +733,6 @@ enum Resolution {
 /// zero matches reports every node (the hints were wrong), several matches
 /// report only those (the hints were not specific enough).
 fn pick_candidate(symbol: &str, nodes: Vec<NodeRow>, hints: SymbolHints<'_>) -> Resolution {
-    if nodes.len() == 1 {
-        return Resolution::One(nodes.into_iter().next().unwrap());
-    }
     let mut scored: Vec<(NodeRow, f64, bool)> = nodes
         .into_iter()
         .map(|node| {
@@ -756,7 +753,7 @@ fn pick_candidate(symbol: &str, nodes: Vec<NodeRow>, hints: SymbolHints<'_>) -> 
         .filter(|(_, (_, _, m))| *m)
         .map(|(i, _)| i)
         .collect();
-    if hints.any() && matched.len() == 1 {
+    if matched.len() == 1 {
         return Resolution::One(scored.swap_remove(matched[0]).0);
     }
 

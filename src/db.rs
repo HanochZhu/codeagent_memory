@@ -37,12 +37,11 @@ CREATE TABLE IF NOT EXISTS edges (
     target TEXT NOT NULL,
     kind TEXT NOT NULL,
     line INTEGER,
+    owner_path TEXT NOT NULL,
     FOREIGN KEY (source) REFERENCES nodes(id) ON DELETE CASCADE,
     FOREIGN KEY (target) REFERENCES nodes(id) ON DELETE CASCADE
 );
 
-CREATE UNIQUE INDEX IF NOT EXISTS idx_edges_identity
-    ON edges(source, target, kind, IFNULL(line, -1));
 CREATE INDEX IF NOT EXISTS idx_edges_source_kind ON edges(source, kind);
 CREATE INDEX IF NOT EXISTS idx_edges_target_kind ON edges(target, kind);
 
@@ -142,23 +141,26 @@ END;
 /// Bumped whenever `SCHEMA` or `migrate` changes. `open_db` only runs the DDL
 /// when the stored version differs, so frequent read tools do not execute the
 /// whole schema batch on every call.
-const DB_SCHEMA_VERSION: i64 = 3;
+const DB_SCHEMA_VERSION: i64 = 4;
 
 pub fn open_db(path: &Path) -> Result<Connection> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let conn = Connection::open(path).with_context(|| format!("open sqlite {}", path.display()))?;
+    let mut conn =
+        Connection::open(path).with_context(|| format!("open sqlite {}", path.display()))?;
     conn.execute_batch(
         "PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000;",
     )?;
     if schema_version(&conn)? != Some(DB_SCHEMA_VERSION) {
-        conn.execute_batch(SCHEMA)?;
-        migrate(&conn)?;
-        conn.execute(
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        tx.execute_batch(SCHEMA)?;
+        migrate(&tx)?;
+        tx.execute(
             "INSERT OR REPLACE INTO meta(key, value) VALUES ('schema_version', ?1)",
             [DB_SCHEMA_VERSION.to_string()],
         )?;
+        tx.commit()?;
     }
     migrate_fts(&conn)?;
     Ok(conn)
@@ -186,6 +188,18 @@ fn schema_version(conn: &Connection) -> Result<Option<i64>> {
 }
 
 fn migrate(conn: &Connection) -> Result<()> {
+    if !column_exists(conn, "edges", "owner_path")? {
+        // The next graph sync rebuilds legacy edges from their stored relation sites.
+        conn.execute(
+            "ALTER TABLE edges ADD COLUMN owner_path TEXT NOT NULL DEFAULT ''",
+            [],
+        )?;
+    }
+    conn.execute_batch(
+        "DROP INDEX IF EXISTS idx_edges_identity;
+         CREATE UNIQUE INDEX IF NOT EXISTS idx_edges_owner_identity
+         ON edges(owner_path, source, target, kind, IFNULL(line, -1));",
+    )?;
     if !column_exists(conn, "files", "modified_ns")? {
         conn.execute("ALTER TABLE files ADD COLUMN modified_ns INTEGER", [])?;
     }

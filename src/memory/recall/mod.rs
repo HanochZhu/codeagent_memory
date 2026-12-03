@@ -111,8 +111,6 @@ pub fn recall(
     let conn = project.connect()?;
     let cfg = Config::load()?;
     let q_vec = embedder.embed(query)?;
-    reembed::reembed_mismatched(&conn, embedder, &q_vec)?;
-
     let vec_hits = vector::vec_hits(&conn, embedder, &q_vec, POOL)?;
     let bm25_hits = bm25::bm25_hits(&conn, query, POOL)?;
 
@@ -134,11 +132,24 @@ pub fn recall(
 
     let fused = fuse_rrf(&raw, RRF_K);
     let direct_matches: HashSet<String> = fused.iter().map(|(id, _)| id.clone()).collect();
-    let seeds = if opts.expand { opts.limit.max(1) } else { 0 };
     let mut revisions = RevisionIndex::default();
-    let expanded = revision::revision_tails(&conn, &mut revisions, &fused, seeds)?;
-    let candidates: Vec<(String, f32)> = fused.into_iter().chain(expanded).collect();
-    let candidate_ids: HashSet<String> = candidates.iter().map(|(id, _)| id.clone()).collect();
+    let candidates = if opts.expand && !opts.include_superseded {
+        // Rank whole revision chains before limiting the results. Only actual
+        // matches in direct_matches are eligible for a retention refresh.
+        let mut best: HashMap<String, f32> = HashMap::new();
+        for (id, relevance) in fused {
+            let tail = revisions.tail_of(&conn, &id)?;
+            best.entry(tail)
+                .and_modify(|s| *s = s.max(relevance))
+                .or_insert(relevance);
+        }
+        best.into_iter().collect()
+    } else if opts.expand {
+        let expanded = revision::revision_tails(&conn, &mut revisions, &fused, opts.limit.max(1))?;
+        fused.into_iter().chain(expanded).collect()
+    } else {
+        fused
+    };
     let now = chrono::Utc::now().timestamp();
 
     let mut hits = Vec::new();
@@ -147,7 +158,7 @@ pub fn recall(
         let r = retention(now, c0(row.recalled_at, row.created_at), row.stability);
         let tail = revisions.tail_of(&conn, &id)?;
         let latest = tail == id;
-        if !opts.include_superseded && !latest && candidate_ids.contains(&tail) {
+        if !opts.include_superseded && !latest && direct_matches.contains(&tail) {
             continue;
         }
         hits.push(RecallHit {
@@ -464,6 +475,66 @@ mod tests {
 
         assert!(hits.iter().any(|hit| hit.id == old && !hit.latest));
         assert!(hits.iter().any(|hit| hit.id == latest && hit.latest));
+    }
+
+    #[test]
+    fn limit_one_folds_all_matching_chains_before_ranking() {
+        let dir = tempdir().unwrap();
+        let project = Project::init(Some(dir.path())).unwrap();
+        let embedder = HashEmbedder::default();
+        let first = add(&project, "quartz threshold", "quartz threshold", None);
+        let second = add(
+            &project,
+            "quartz threshold beta",
+            "quartz threshold beta",
+            None,
+        );
+        let first_tail = revise(&project, "marine biology", "ocean currents", &first);
+        let second_tail = revise(&project, "volcanic activity", "molten rock", &second);
+        let conn = project.connect().unwrap();
+        conn.execute(
+            "UPDATE solutions SET embedding = NULL WHERE id IN (?1, ?2)",
+            rusqlite::params![first_tail, second_tail],
+        )
+        .unwrap();
+        let opts = RecallOptions {
+            limit: 1,
+            ..Default::default()
+        };
+        let raw = recall(
+            &project,
+            &embedder,
+            "quartz threshold",
+            RecallOptions {
+                expand: false,
+                ..opts
+            },
+        )
+        .unwrap();
+        assert_eq!(raw[0].id, first);
+        let hits = recall(&project, &embedder, "quartz threshold", opts).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id, first_tail);
+        assert!(hits[0].latest);
+        assert_eq!(hits[0].relevance, raw[0].relevance);
+    }
+
+    #[test]
+    fn unrelated_query_returns_no_hit_and_preserves_stability() {
+        let dir = tempdir().unwrap();
+        let project = Project::init(Some(dir.path())).unwrap();
+        let id = add(&project, "sqlite", "sqlite", None);
+        let conn = project.connect().unwrap();
+        let before = stability_of(&conn, &id);
+        let hits = recall(
+            &project,
+            &HashEmbedder::default(),
+            "penguin galaxy",
+            Default::default(),
+        )
+        .unwrap();
+        assert!(hits.is_empty(), "{hits:?}");
+        assert_eq!(stability_of(&conn, &id), before);
     }
 
     #[test]

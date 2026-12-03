@@ -21,6 +21,7 @@ pub(super) fn vec_hits(
 ) -> Result<Vec<(String, f32)>> {
     let current_model = embedder.model_id();
     let mut hits = Vec::new();
+    let mut stale = Vec::new();
     {
         let mut stmt = conn.prepare(
             "SELECT id, embedding, embedding_model FROM solutions WHERE embedding IS NOT NULL",
@@ -36,11 +37,15 @@ pub(super) fn vec_hits(
             let (id, blob, stored_model) = row?;
             let emb = decode_f32(&blob);
             if !embedding_usable(stored_model.as_deref(), &emb, current_model, q_vec) {
+                stale.push(id);
                 continue;
             }
             hits.push((id, cosine(q_vec, &emb)));
         }
     }
+    hits.extend(super::reembed::reembed_mismatched(
+        conn, embedder, q_vec, &stale,
+    )?);
     sort_desc(&mut hits);
     hits.truncate(pool);
     keep_near_top(&mut hits, VEC_KEEP);

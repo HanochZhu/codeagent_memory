@@ -68,13 +68,13 @@ pub(super) fn sort_desc(items: &mut [(String, f32)]) {
 }
 
 /// Drop entries below `ratio` of the best one. `items` must be sorted
-/// descending. The best entry always stays, even when it is not positive.
+/// descending. A path with no positive evidence contributes no ranks.
 pub(super) fn keep_near_top(items: &mut Vec<(String, f32)>, ratio: f32) {
     let Some(&(_, top)) = items.first() else {
         return;
     };
     if top <= 0.0 {
-        items.truncate(1);
+        items.clear();
         return;
     }
     items.retain(|(_, s)| *s >= top * ratio);
@@ -133,13 +133,13 @@ mod tests {
     }
 
     #[test]
-    fn keep_near_top_keeps_the_best_even_when_not_positive() {
+    fn keep_near_top_requires_positive_evidence() {
         let mut items = vec![("a".to_string(), 2.0), ("b".into(), 0.7), ("c".into(), 0.5)];
         keep_near_top(&mut items, 0.3);
         assert_eq!(items.len(), 2);
 
         let mut flat = vec![("a".to_string(), 0.0), ("b".into(), 0.0)];
         keep_near_top(&mut flat, 0.3);
-        assert_eq!(flat, vec![("a".to_string(), 0.0)]);
+        assert!(flat.is_empty());
     }
 }

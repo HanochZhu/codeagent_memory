@@ -1014,6 +1014,114 @@ fn sync_resolves_calls_to_definitions_added_in_another_file() {
 }
 
 #[test]
+fn impl_edge_follows_its_file_through_migration_rename_and_removal() {
+    use cam::code::{index_project, sync_project};
+    use cam::project::Project;
+
+    let dir = tempdir().unwrap();
+    let project = Project::init(Some(dir.path())).unwrap();
+    fs::write(
+        dir.path().join("types.rs"),
+        "pub struct Widget;\npub trait Render {}",
+    )
+    .unwrap();
+    let first = dir.path().join("a_impl.rs");
+    let last = dir.path().join("z_impl.rs");
+    fs::write(&first, "impl Render for Widget {}").unwrap();
+    index_project(&project).unwrap();
+    let has_impl = || {
+        let result = cam_json(dir.path(), &["ref", "Widget", "--callees"]);
+        entry_names(&result["refs"]).contains(&"Render")
+    };
+    assert!(has_impl());
+
+    // A version-3 database can have raw impl rows but no corresponding edge.
+    let db = rusqlite::Connection::open(project.db_path()).unwrap();
+    db.execute_batch(
+        "DROP INDEX idx_edges_owner_identity;
+         ALTER TABLE edges DROP COLUMN owner_path;
+         CREATE UNIQUE INDEX idx_edges_identity ON edges(source, target, kind, IFNULL(line, -1));
+         DELETE FROM edges WHERE kind = 'implements';
+         UPDATE meta SET value = '3' WHERE key = 'schema_version';
+         UPDATE meta SET value = '1' WHERE key = 'graph_refs_version';",
+    )
+    .unwrap();
+    assert_eq!(sync_project(&project).unwrap().files_parsed, 0);
+    assert!(has_impl());
+    fs::rename(&first, &last).unwrap();
+    sync_project(&project).unwrap();
+    assert!(has_impl());
+    fs::remove_file(last).unwrap();
+    sync_project(&project).unwrap();
+    assert!(!has_impl());
+}
+
+#[test]
+fn failed_full_index_keeps_the_previous_graph_visible_to_readers() {
+    use cam::code::{index_project, index_project_with_progress, IndexPhase};
+    use cam::project::Project;
+
+    let dir = tempdir().unwrap();
+    let project = Project::init(Some(dir.path())).unwrap();
+    let file = dir.path().join("lib.rs");
+    fs::write(&file, "fn original() {}").unwrap();
+    index_project(&project).unwrap();
+    let reader = rusqlite::Connection::open(project.db_path()).unwrap();
+    reader
+        .execute_batch(
+            "CREATE TRIGGER fail_rebuild BEFORE INSERT ON meta WHEN NEW.key = 'graph_refs_version'
+         BEGIN SELECT RAISE(ABORT, 'simulated store failure'); END;",
+        )
+        .unwrap();
+    fs::write(&file, "fn replacement() {}").unwrap();
+    let visible = || {
+        reader
+            .query_row("SELECT name FROM nodes WHERE kind = 'function'", [], |r| {
+                r.get::<_, String>(0)
+            })
+            .unwrap()
+    };
+    let mut observed = false;
+    let err = index_project_with_progress(&project, &mut |event| {
+        if matches!(event.phase, IndexPhase::Storing) && event.current > 0 {
+            observed = true;
+            assert_eq!(visible(), "original");
+        }
+    })
+    .unwrap_err();
+    assert!(observed);
+    assert!(
+        err.to_string().contains("simulated store failure"),
+        "{err:#}"
+    );
+    assert_eq!(visible(), "original");
+    reader.execute_batch("DROP TRIGGER fail_rebuild").unwrap();
+    index_project(&project).unwrap();
+    assert_eq!(visible(), "replacement");
+}
+
+#[test]
+fn unique_symbol_must_match_all_ref_hints() {
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join("types.rs"), "pub struct Widget;").unwrap();
+    cam_json(dir.path(), &["index"]);
+    for (hint, value) in [
+        ("--kind", "function"),
+        ("--file", "wrong.rs"),
+        ("--scope", "sub"),
+    ] {
+        let result = cam_json(dir.path(), &["ref", "Widget", "--callees", hint, value]);
+        assert_eq!(result["status"], "ambiguous", "{result}");
+        assert_eq!(result["total_candidates"], 1);
+    }
+    let result = cam_json(
+        dir.path(),
+        &["ref", "Widget", "--callees", "--kind", "struct"],
+    );
+    assert_eq!(result["resolved"]["kind"], "struct");
+}
+
+#[test]
 fn cli_sync_refuses_when_another_process_owns_the_lock() {
     use cam::code::IncrementalLock;
     use cam::project::Project;
